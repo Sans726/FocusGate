@@ -73,10 +73,16 @@ El pipeline conserva las tareas de calidad del flujo anterior y añade revisión
 de publicación, Python explícito, permisos de lectura y reportes de CI.
 No compila una distribución firmada ni despliega el backend.
 
-GitHub CLI no está instalado ni disponible en el PATH de esta sesión. No se
-instalaron herramientas ni se cambiaron credenciales. Sin repositorio remoto,
-la ejecución de GitHub Actions queda pendiente. La visibilidad pública requiere
-aprobación explícita del titular, al igual que una licencia para el código propio.
+El 30 de noviembre de 2026 se publicó la edición preparada en
+[Sans726/FocusGate](https://github.com/Sans726/FocusGate) como repositorio privado,
+con descripción y topics académicos. El commit inicial `c2c25c0` se conserva.
+GitHub CLI ya estaba instalado y autenticado al retomar la publicación; no se
+instalaron herramientas ni se cambiaron credenciales.
+
+El estado remoto de las comprobaciones se consulta en
+[GitHub Actions](https://github.com/Sans726/FocusGate/actions/workflows/quality.yml).
+La visibilidad pública requiere aprobación explícita del titular, al igual que
+una licencia para el código propio.
 
 ## Límites de la evidencia
 
