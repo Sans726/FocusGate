@@ -1,0 +1,4 @@
+# Copiar a local.properties sólo para personalizar un laboratorio aislado.
+# sdk.dir=/ruta/al/android-sdk
+focusgate.apiBase=https://focusgate.invalid
+focusgate.mobileKey=academic-example-not-a-secret

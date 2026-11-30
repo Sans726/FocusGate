@@ -1,0 +1,108 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- aro simple -->
+    <path
+        android:fillColor="#DCEAF5"
+        android:fillType="evenOdd"
+        android:pathData="
+            M54,10
+            A44,44 0,1 0,54,98
+            A44,44 0,1 0,54,10
+            M54,16
+            A38,38 0,1 1,54,92
+            A38,38 0,1 1,54,16 Z" />
+
+    <!-- cuerpo principal CCTV -->
+    <path
+        android:fillColor="#DCEAF5"
+        android:pathData="
+            M28,34
+            Q29,30 33,30
+            L45,30
+            Q57,31 68,36
+            L83,42
+            Q85,43 84,45
+            L74,57
+            Q72,60 68,60
+            L56,60
+            Q52,60 50,57
+            L34,50
+            Q28,47 28,41
+            Z" />
+
+    <!-- cara inferior -->
+    <path
+        android:fillColor="#9CB2C4"
+        android:pathData="
+            M30,41
+            L56,47
+            L53,57
+            L36,50
+            Q31,48 30,41
+            Z" />
+
+    <!-- frente/lente oscuro sobrio -->
+    <path
+        android:fillColor="#0C1826"
+        android:pathData="
+            M61,46
+            L79,46
+            Q79,49 76,52
+            L69,59
+            L58,59
+            Q56,59 56,56
+            L56,52
+            Q56,50 58,48
+            Z" />
+
+    <!-- pequeño reflejo neutro -->
+    <path
+        android:fillColor="#F7FBFF"
+        android:fillAlpha="0.55"
+        android:pathData="
+            M63,48
+            L73,48
+            L69,51
+            L61,51
+            Z" />
+
+    <!-- soporte -->
+    <path
+        android:fillColor="#DCEAF5"
+        android:pathData="
+            M39,55
+            L50,61
+            L47,69
+            L39,69
+            Q36,64 39,55
+            Z" />
+
+    <!-- base -->
+    <path
+        android:fillColor="#DCEAF5"
+        android:pathData="
+            M27,63
+            L37,63
+            L39,72
+            L32,75
+            L32,83
+            L26,83
+            Z" />
+
+    <!-- brazo inferior -->
+    <path
+        android:fillColor="#B8CBD9"
+        android:pathData="
+            M32,74
+            L57,64
+            Q60,63 60,66
+            L60,68
+            Q60,70 57,71
+            L39,83
+            L30,83
+            Z" />
+</vector>

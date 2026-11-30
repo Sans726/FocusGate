@@ -1,0 +1,7 @@
+Google Material Icons — Copyright Google Inc.
+Licensed under the Apache License, Version 2.0.
+https://github.com/google/material-design-icons
+
+Some FocusGate fg_ic_*.xml vectors adapt Material Icons geometry, with changes
+to coordinates, grouping and/or details. This notice does not apply to
+FocusGate's original logo, landscapes or narrative figure.

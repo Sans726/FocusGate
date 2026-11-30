@@ -1,0 +1,2293 @@
+#!/usr/bin/env python3
+import os
+import sys
+import json
+import sqlite3
+import subprocess
+import time
+import urllib.request
+import fcntl
+from contextlib import closing
+from datetime import datetime, date, timedelta
+from zoneinfo import ZoneInfo
+
+CONFIG_PATH = os.environ.get("FOCUSGATE_CONFIG", os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "config.env"))
+LOCK_PATH = os.environ.get("FOCUSGATE_LOCK", os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "data", "friction.lock"))
+FOCUSGATE_TIMEZONE_NAME = "America/Mexico_City"
+FOCUSGATE_TIMEZONE = ZoneInfo(FOCUSGATE_TIMEZONE_NAME)
+WEEKEND_DAYS = {5, 6}
+WEEKEND_SATURDAY_OPEN_HOUR = 6
+WEEKEND_SATURDAY_CLOSE_HOUR = 22
+WEEKEND_SUNDAY_OPEN_HOUR = 6
+WEEKEND_SUNDAY_CLOSE_HOUR = 22
+
+
+def focusgate_datetime(at_ts: int | None = None) -> datetime:
+    if at_ts is None:
+        return datetime.now(FOCUSGATE_TIMEZONE)
+    return datetime.fromtimestamp(int(at_ts), FOCUSGATE_TIMEZONE)
+
+
+def weekend_policy(at_ts: int | None = None) -> dict:
+    current = focusgate_datetime(at_ts)
+    day_active = current.weekday() in WEEKEND_DAYS
+
+    if current.weekday() == 5:
+        start_date = current.date()
+        start_hour = WEEKEND_SATURDAY_OPEN_HOUR
+        end_hour = WEEKEND_SATURDAY_CLOSE_HOUR
+    elif current.weekday() == 6:
+        start_date = current.date()
+        start_hour = WEEKEND_SUNDAY_OPEN_HOUR
+        end_hour = WEEKEND_SUNDAY_CLOSE_HOUR
+    else:
+        days_until_saturday = (5 - current.weekday()) % 7 or 7
+        start_date = current.date() + timedelta(days=days_until_saturday)
+
+    starts = datetime.combine(
+        start_date,
+        datetime.min.time(),
+        tzinfo=FOCUSGATE_TIMEZONE,
+    ).replace(hour=start_hour if day_active else WEEKEND_SATURDAY_OPEN_HOUR)
+    ends = starts.replace(hour=end_hour if day_active else WEEKEND_SATURDAY_CLOSE_HOUR)
+    # Weekend benefits (unlimited duration/credits) remain available, but the
+    # server never opens access on its own. The user must request a pass.
+    return {
+        "active": False,
+        "automatic": False,
+        "day_active": day_active,
+        "mode": "weekend" if day_active else "weekday",
+        "timezone": FOCUSGATE_TIMEZONE_NAME,
+        "starts_at": int(starts.timestamp()),
+        "ends_at": int(ends.timestamp()),
+        "starts_at_human": starts.strftime("%Y-%m-%d %H:%M:%S"),
+        "ends_at_human": ends.strftime("%Y-%m-%d %H:%M:%S"),
+        "unlimited_duration": day_active,
+        "unlimited_credits": day_active,
+        "night_seal_suspended": False,
+    }
+
+
+def pass_cutoff_ts(at_ts: int | None = None) -> int:
+    current = focusgate_datetime(at_ts)
+    if current.weekday() == 5:
+        return int(current.replace(
+            hour=WEEKEND_SATURDAY_CLOSE_HOUR, minute=0, second=0, microsecond=0
+        ).timestamp())
+    if current.weekday() == 6:
+        return int(current.replace(
+            hour=WEEKEND_SUNDAY_CLOSE_HOUR, minute=0, second=0, microsecond=0
+        ).timestamp())
+    return night_cutoff_ts(current.date())
+
+
+def pass_request_allowed(at_ts: int, weekend: dict | None = None) -> bool:
+    """Manual requests follow the same 06:00–22:00 window every day.
+
+    Weekends no longer open automatically, so a weekend pass is a deliberate
+    user action just like a weekday pass.
+    """
+    current = focusgate_datetime(at_ts)
+    minute_of_day = current.hour * 60 + current.minute
+    return 6 * 60 <= minute_of_day < 22 * 60
+
+
+def dev_mode_enabled(env: dict | None = None) -> bool:
+    return (env or {}).get("FOCUSGATE_DEV_MODE", "0") == "1"
+
+
+def effective_pass_cutoff_ts(env: dict, at_ts: int | None = None) -> int:
+    """Return the safety cutoff, bypassing the nightly seal only in dev mode."""
+    at_ts = at_ts or now_ts()
+    if dev_mode_enabled(env):
+        return at_ts + 24 * 60 * 60
+    return pass_cutoff_ts(at_ts)
+
+
+def load_env(path: str) -> dict:
+    env = {}
+    with open(path, "r", encoding="utf-8") as f:
+        for raw in f:
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            value = value.strip().strip('"').strip("'")
+            env[key.strip()] = value
+    return env
+
+
+def now_ts() -> int:
+    return int(focusgate_datetime().timestamp())
+
+
+def schedule_pending_open(opens_at: int, *, owner: tuple[int, int] | None = None) -> None:
+    """Wake at the exact pending deadline; the periodic timer remains fallback."""
+    subprocess.Popen(
+        [sys.executable, os.path.realpath(__file__), "open-at", str(int(opens_at))],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        close_fds=True,
+        **({"user": owner[0], "group": owner[1], "extra_groups": []} if owner else {}),
+    )
+
+
+def open_at(opens_at: int) -> int:
+    remaining = int(opens_at) - now_ts()
+    if remaining > 0:
+        time.sleep(remaining)
+    return expire()
+
+
+def fmt_ts(value: str) -> str:
+    try:
+        ts = int(value)
+    except (TypeError, ValueError):
+        return "-"
+    if ts <= 0:
+        return "-"
+    return focusgate_datetime(ts).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def read_state(db_path: str) -> dict:
+    con = sqlite3.connect(db_path)
+    try:
+        rows = con.execute("SELECT key, value FROM state").fetchall()
+        return {k: v for k, v in rows}
+    finally:
+        con.close()
+
+
+def state_set(con: sqlite3.Connection, key: str, value: str) -> None:
+    con.execute(
+        """
+        INSERT INTO state (key, value)
+        VALUES (?, ?)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value
+        """,
+        (key, value),
+    )
+
+
+def log_event(
+    con: sqlite3.Connection,
+    event: str,
+    mode: str = "",
+    categories: str = "",
+    duration_minutes: int | None = None,
+    reason: str = "",
+    details: str = "",
+) -> None:
+    con.execute(
+        """
+        INSERT INTO events (ts, event, mode, categories, duration_minutes, reason, details)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (now_ts(), event, mode, categories, duration_minutes, reason, details),
+    )
+
+
+def read_adlists(gravity_db: str, ids: dict) -> dict:
+    con = sqlite3.connect(gravity_db)
+    try:
+        result = {}
+        for category, adlist_id in ids.items():
+            row = con.execute(
+                "SELECT id, enabled, comment FROM adlist WHERE id = ?",
+                (adlist_id,),
+            ).fetchone()
+            if row:
+                result[category] = {
+                    "id": row[0],
+                    "enabled": bool(row[1]),
+                    "comment": row[2],
+                }
+            else:
+                result[category] = {
+                    "id": adlist_id,
+                    "enabled": None,
+                    "comment": "MISSING",
+                }
+        return result
+    finally:
+        con.close()
+
+
+def adlist_ids(env: dict) -> dict:
+    configured = {
+        "social": int(env["ADLIST_SOCIAL_ID"]),
+        "nsfw": int(env["ADLIST_NSFW_ID"]),
+        "streaming": int(env["ADLIST_STREAMING_ID"]),
+        "gaming": int(env["ADLIST_GAMING_ID"]),
+        "shopping": int(env["ADLIST_SHOPPING_ID"]),
+    }
+    comments = {
+        "social": "social media",
+        "nsfw": "nsfw",
+        "streaming": "FocusGate - Streaming",
+        "gaming": "FocusGate - Gaming",
+        "shopping": "FocusGate - Shopping",
+    }
+
+    con = sqlite3.connect(env["PIHOLE_GRAVITY"])
+    try:
+        resolved = {}
+        for category, configured_id in configured.items():
+            expected = comments[category]
+            row = con.execute(
+                "SELECT id, comment FROM adlist WHERE id=?",
+                (configured_id,),
+            ).fetchone()
+
+            if row and str(row[1] or "") == expected:
+                resolved[category] = int(row[0])
+                continue
+
+            matches = con.execute(
+                "SELECT id FROM adlist WHERE comment=? ORDER BY id",
+                (expected,),
+            ).fetchall()
+            if len(matches) != 1:
+                raise RuntimeError(
+                    f"Cannot resolve {category}: configured_id={configured_id}, "
+                    f"comment={expected!r}, matches={len(matches)}"
+                )
+            resolved[category] = int(matches[0][0])
+
+        return resolved
+    finally:
+        con.close()
+
+
+def set_adlists_enabled(gravity_db: str, ids: list[int], enabled: bool) -> None:
+    con = sqlite3.connect(gravity_db)
+    try:
+        con.execute("BEGIN")
+        for adlist_id in ids:
+            con.execute(
+                "UPDATE adlist SET enabled = ?, date_modified = CAST(strftime('%s','now') AS INT) WHERE id = ?",
+                (1 if enabled else 0, adlist_id),
+            )
+        con.commit()
+    except Exception:
+        con.rollback()
+        raise
+    finally:
+        con.close()
+
+
+def notify(env: dict, title: str, message: str, priority: str = "default") -> None:
+    if env.get("NTFY_ENABLED", "0") != "1":
+        return
+
+    base = env.get("NTFY_URL", "").rstrip("/")
+    topic = env.get("NTFY_TOPIC", "")
+    if not base or not topic:
+        return
+
+    url = f"{base}/{topic}"
+    data = message.encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        method="POST",
+        headers={
+            "Title": title,
+            "Priority": priority,
+            "Tags": "cherries,shield",
+        },
+    )
+
+    try:
+        urllib.request.urlopen(req, timeout=3).read()
+    except Exception:
+        # No romper FocusGate si ntfy falla
+        pass
+
+
+def run_gravity(env: dict) -> None:
+    container = env.get("PIHOLE_CONTAINER", "pihole")
+    verbose = env.get("FOCUSGATE_VERBOSE_GRAVITY", "0") == "1"
+
+    if verbose:
+        subprocess.run(["docker", "exec", container, "pihole", "-g"], check=True)
+    else:
+        subprocess.run(
+            ["docker", "exec", container, "pihole", "-g"],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.STDOUT,
+        )
+
+
+def status() -> int:
+    env = load_env(CONFIG_PATH)
+    state = read_state(env["STATE_DB"])
+    ids = adlist_ids(env)
+    adlists = read_adlists(env["PIHOLE_GRAVITY"], ids)
+
+    mode = state.get("mode", "unknown")
+    opens_at = state.get("pass_opens_at", "0")
+    expires_at = state.get("pass_expires_at", "0")
+    categories = state.get("categories", "")
+
+    print("FocusGate / friction")
+    print("====================")
+    print(f"Mode:        {mode}")
+    print(f"Categories:  {categories or '-'}")
+    print(f"Opens at:    {fmt_ts(opens_at)}")
+    print(f"Expires at:  {fmt_ts(expires_at)}")
+
+    if str(expires_at).isdigit() and int(expires_at) > now_ts():
+        remaining = int(expires_at) - now_ts()
+        mins = remaining // 60
+        secs = remaining % 60
+        print(f"Remaining:   {mins}m {secs}s")
+    else:
+        print("Remaining:   -")
+
+    print()
+    print("Pi-hole FocusGate lists")
+    print("--------------------")
+    for category, item in adlists.items():
+        enabled = item["enabled"]
+        if enabled is True:
+            state_txt = "ON / blocked"
+        elif enabled is False:
+            state_txt = "OFF / open"
+        else:
+            state_txt = "MISSING"
+        print(f"{category:<10} id={item['id']:<3} {state_txt:<14} {item['comment']}")
+
+    return 0
+
+
+def validate_weekly_schedule(value: dict) -> dict:
+    if (not isinstance(value, dict) or type(value.get("enabled")) is not bool
+            or type(value.get("version")) is not int or value["version"] != 1):
+        raise ValueError("invalid_schedule|Horario semanal inválido.")
+    windows = value.get("windows")
+    if not isinstance(windows, list) or len(windows) > 256:
+        raise ValueError("invalid_schedule|Demasiadas franjas o formato inválido.")
+    result, seen = [], set()
+    for item in windows:
+        if not isinstance(item, dict):
+            raise ValueError("invalid_schedule|Franja inválida.")
+        identity, day, start, end = (item.get(k) for k in ("id", "day", "start", "end"))
+        cats = item.get("categories")
+        if (not isinstance(identity, str) or not identity.strip() or len(identity) > 128 or identity in seen
+                or type(day) is not int or not 1 <= day <= 7
+                or type(start) is not int or not 0 <= start < 1440
+                or type(end) is not int or not 1 <= end <= 1440 or start == end
+                or not isinstance(cats, list) or not cats or any(not isinstance(c, str) for c in cats)
+                or len(set(cats)) != len(cats) or not set(cats) <= set(PASS_CATEGORY_ORDER + ["other"])):
+            raise ValueError("invalid_schedule|Franja o categorías inválidas.")
+        seen.add(identity)
+        result.append({"id": identity, "day": day, "start": start, "end": end, "categories": sorted(cats)})
+    return {"version": 1, "enabled": value["enabled"],
+            "windows": sorted(result, key=lambda w: (w["day"], w["start"], w["id"]))}
+
+
+def weekly_schedule_from_state(state: dict) -> dict | None:
+    raw = state.get("weekly_schedule_v1")
+    if raw is None:
+        return None
+    try:
+        return validate_weekly_schedule(json.loads(raw))
+    except (ValueError, TypeError):
+        return {"version": 1, "enabled": True, "windows": []}
+
+
+def schedule_slots(schedule: dict | None) -> dict[str, set[int]]:
+    slots = {}
+    if schedule and schedule["enabled"]:
+        for window in schedule["windows"]:
+            start = (window["day"] - 1) * 1440 + window["start"]
+            duration = (window["end"] - window["start"]) % 1440 or 1440
+            minutes = {(start + offset) % 10080 for offset in range(duration)}
+            for category in window["categories"]:
+                slots.setdefault(category, set()).update(minutes)
+    return slots
+
+
+def scheduled_categories(schedule: dict | None, at_ts: int) -> set[str]:
+    local = focusgate_datetime(at_ts)
+    minute = local.weekday() * 1440 + local.hour * 60 + local.minute
+    return {category for category, minutes in schedule_slots(schedule).items() if minute in minutes}
+
+
+def reconcile_network_access(env: dict, state: dict, at_ts: int) -> None:
+    allowed = set()
+    if state.get("mode", "locked") in {"locked", "pending", "open"}:
+        allowed = scheduled_categories(weekly_schedule_from_state(state), at_ts)
+        if state.get("mode") == "open" and int(state.get("pass_expires_at", "0") or "0") > at_ts:
+            allowed.update(state.get("categories", "").split(","))
+    ids = adlist_ids(env)
+    actual = read_adlists(env["PIHOLE_GRAVITY"], ids)
+    changed = any(item["enabled"] != (category not in allowed) for category, item in actual.items())
+    if changed or state.get("network_reconcile_pending") == "1":
+        with closing(sqlite3.connect(env["STATE_DB"])) as con, con:
+            state_set(con, "network_reconcile_pending", "1")
+        with closing(sqlite3.connect(env["PIHOLE_GRAVITY"])) as con, con:
+            for category, identity in ids.items():
+                con.execute("UPDATE adlist SET enabled=?, date_modified=CAST(strftime('%s','now') AS INT) WHERE id=?",
+                            (int(category not in allowed), identity))
+        run_gravity(env)
+        with closing(sqlite3.connect(env["STATE_DB"])) as con, con:
+            state_set(con, "network_reconcile_pending", "0")
+    arm_schedule_boundary(env, weekly_schedule_from_state(state), at_ts)
+
+
+def next_schedule_boundary(schedule: dict | None, at_ts: int) -> int:
+    target = 0
+    if schedule and schedule["enabled"]:
+        local = focusgate_datetime(at_ts)
+        boundaries = []
+        for offset in range(-1, 9):
+            day = local.date() + timedelta(days=offset)
+            for window in schedule["windows"]:
+                if window["day"] != day.isoweekday():
+                    continue
+                start = datetime.combine(day, datetime.min.time(), tzinfo=FOCUSGATE_TIMEZONE) + timedelta(minutes=window["start"])
+                duration = (window["end"] - window["start"]) % 1440 or 1440
+                for boundary in (int(start.timestamp()), int((start + timedelta(minutes=duration)).timestamp())):
+                    if boundary > at_ts:
+                        boundaries.append(boundary)
+        target = min(boundaries, default=0)
+    return target
+
+
+def schedule_access_lease(schedule: dict | None, revision: int, at_ts: int, mode: str) -> dict:
+    """Authorize only today's currently open scope, never a future occurrence.
+
+    Like a pass lease, this explicit server grant survives transport failures
+    until its exact deadline. Any boundary requires fresh authorization.
+    """
+    categories = scheduled_categories(schedule, at_ts) if mode in {"locked", "pending", "open"} else set()
+    return {"revision": revision, "categories": sorted(categories),
+            "expires_at": next_schedule_boundary(schedule, at_ts) if categories and revision > 0 else 0}
+
+
+def arm_schedule_boundary(env: dict, schedule: dict | None, at_ts: int) -> None:
+    target = next_schedule_boundary(schedule, at_ts)
+    state = read_state(env["STATE_DB"])
+    if target and int(state.get("schedule_boundary_at", "0") or "0") != target:
+        try:
+            if os.geteuid() == 0:
+                metadata = os.stat(LOCK_PATH)
+                # Admin activation must not leave a root timer that later tries
+                # to recreate the service-owned lock in sticky /tmp.
+                schedule_pending_open(target, owner=(metadata.st_uid, metadata.st_gid))
+            else:
+                schedule_pending_open(target)
+        except OSError:
+            return  # The existing minute timer remains the recovery path.
+        with closing(sqlite3.connect(env["STATE_DB"])) as con, con:
+            state_set(con, "schedule_boundary_at", str(target))
+
+
+def set_weekly_schedule(raw: str, bootstrap: bool = False) -> int:
+    try:
+        proposed = validate_weekly_schedule(json.loads(raw))
+    except (ValueError, TypeError) as error:
+        return pass_error("invalid_schedule", str(error))
+    if bootstrap and proposed["enabled"]:
+        return pass_error("invalid_schedule", "El borrador inicial debe estar desactivado.")
+    env = load_env(CONFIG_PATH)
+    with open(LOCK_PATH, "w", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = read_state(env["STATE_DB"])
+        current = weekly_schedule_from_state(state)
+        if bootstrap and current is not None:
+            return 0  # Create-only: another device cannot replace an existing schedule.
+        before, after = schedule_slots(current), schedule_slots(proposed)
+        relaxed = {c for c, minutes in after.items() if minutes - before.get(c, set())}
+        open_categories = set(state.get("categories", "").split(","))
+        if set(PASS_CATEGORY_ORDER) <= open_categories:
+            open_categories.add("other")
+        active = state.get("mode") == "open" and int(state.get("pass_expires_at", "0") or "0") > now_ts()
+        if relaxed and not dev_mode_enabled(env) and not (active and relaxed <= open_categories):
+            return pass_error("schedule_pass_required", "Ampliar el horario requiere un pase activo de las categorías afectadas.")
+        with closing(sqlite3.connect(env["STATE_DB"])) as con, con:
+            state_set(con, "weekly_schedule_v1", json.dumps(proposed, sort_keys=True))
+            state_set(con, "weekly_schedule_revision", str(int(state.get("weekly_schedule_revision", "0")) + 1))
+            log_event(con, "schedule_saved", mode=state.get("mode", "locked"), categories="",
+                      details=f"enabled={int(proposed['enabled'])}; windows={len(proposed['windows'])}")
+        reconcile_network_access(env, read_state(env["STATE_DB"]), now_ts())
+    return 0
+
+
+def activate_weekly_schedule_once() -> int:
+    if os.geteuid() != 0:
+        return pass_error("schedule_admin_required", "La activación excepcional requiere administración local.")
+    env = load_env(CONFIG_PATH)
+    # The running service owns this lock in sticky /tmp. Opening it with
+    # O_CREAT ("w") as root is denied by fs.protected_regular on Linux.
+    # flock only needs an existing read descriptor, as in the deployer.
+    with open(LOCK_PATH, "r", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = read_state(env["STATE_DB"])
+        schedule = weekly_schedule_from_state(state)
+        if state.get("schedule_activation_used") == "1":
+            if schedule and schedule["enabled"]:
+                reconcile_network_access(env, state, now_ts())
+                print("FocusGate: one-time activation already applied; no new exception used.")
+                return 0
+            return pass_error("schedule_activation_used", "La excepción de activación ya se usó.")
+        if not schedule or not schedule["windows"]:
+            return pass_error("schedule_empty", "Primero sincroniza el borrador con sus franjas guardadas.")
+        schedule["enabled"] = True
+        with closing(sqlite3.connect(env["STATE_DB"])) as con, con:
+            state_set(con, "weekly_schedule_v1", json.dumps(schedule, sort_keys=True))
+            state_set(con, "weekly_schedule_revision", str(int(state.get("weekly_schedule_revision", "0")) + 1))
+            state_set(con, "schedule_activation_used", "1")
+            log_event(con, "schedule_admin_activated", mode=state.get("mode", "locked"), categories="",
+                      details="one_time=1; keys=0")
+        reconcile_network_access(env, read_state(env["STATE_DB"]), now_ts())
+    print("FocusGate: weekly schedule activated once; no pass or key consumed.")
+    return 0
+
+
+def seal() -> int:
+    env = load_env(CONFIG_PATH)
+    with open(LOCK_PATH, "w", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return seal_without_lock(env, details="Manual seal")
+
+
+def today_str():
+    return focusgate_datetime().date().isoformat()
+
+
+PASS_DAILY_ALLOWANCE = 1
+PASS_MAX_CREDITS = 2
+PASS_CUTOFF_HOUR = 22
+PASS_CUTOFF_MINUTE = 30
+PASS_START_HOUR = 6
+PASS_MINIMUM_MINUTES = 5
+PASS_STEP_MINUTES = 5
+
+
+def day_bounds(day: date) -> tuple[int, int]:
+    start_dt = datetime.combine(day, datetime.min.time(), tzinfo=FOCUSGATE_TIMEZONE)
+    end_dt = datetime.combine(day + timedelta(days=1), datetime.min.time(), tzinfo=FOCUSGATE_TIMEZONE)
+    return int(start_dt.timestamp()), int(end_dt.timestamp())
+
+
+def night_cutoff_ts(day: date | None = None) -> int:
+    day = day or focusgate_datetime().date()
+    cutoff = datetime.combine(
+        day,
+        datetime.min.time(),
+        tzinfo=FOCUSGATE_TIMEZONE,
+    ).replace(hour=PASS_CUTOFF_HOUR, minute=PASS_CUTOFF_MINUTE)
+    return int(cutoff.timestamp())
+
+
+def count_pass_requests_for_day(db_path: str, day: date) -> int:
+    start, end = day_bounds(day)
+    con = sqlite3.connect(db_path)
+    try:
+        row = con.execute(
+            """
+            SELECT COUNT(*)
+            FROM events
+            WHERE event = 'pass_requested'
+              AND ts >= ?
+              AND ts < ?
+            """,
+            (start, end),
+        ).fetchone()
+        return int(row[0] or 0)
+    finally:
+        con.close()
+
+
+def pass_request_id_exists(db_path: str, request_id: str) -> bool:
+    if not request_id:
+        return False
+    con = sqlite3.connect(db_path)
+    try:
+        row = con.execute(
+            """
+            SELECT 1 FROM events
+            WHERE event = 'pass_requested' AND details LIKE ?
+            LIMIT 1
+            """,
+            (f"%request_id={request_id}%",),
+        ).fetchone()
+        return row is not None
+    finally:
+        con.close()
+
+
+def pass_policy(env: dict, at_ts: int | None = None) -> dict:
+    at_ts = at_ts or now_ts()
+    at_dt = focusgate_datetime(at_ts)
+    today = at_dt.date()
+    yesterday = today - timedelta(days=1)
+    weekend = weekend_policy(at_ts)
+    weekend["night_seal_suspended"] = dev_mode_enabled(env)
+
+    used_today = count_pass_requests_for_day(env["STATE_DB"], today)
+    used_yesterday = count_pass_requests_for_day(env["STATE_DB"], yesterday)
+
+    credits = PASS_DAILY_ALLOWANCE
+    if used_yesterday == 0:
+        credits += 1
+
+    credits = min(PASS_MAX_CREDITS, credits)
+    remaining = max(0, credits - used_today)
+    cutoff = effective_pass_cutoff_ts(env, at_ts)
+    request_allowed = pass_request_allowed(at_ts, weekend) or (
+        dev_mode_enabled(env)
+    )
+
+    budget = pass_budget(env, at_ts, policy_values={
+        "credits": credits,
+        "remaining": remaining,
+        "used_today": used_today,
+        "used_yesterday": used_yesterday,
+        "cutoff": cutoff,
+        "weekend": weekend,
+        "request_allowed": request_allowed,
+    })
+
+    return {
+        "date": today.isoformat(),
+        "cutoff_ts": cutoff,
+        "cutoff_time": fmt_ts(cutoff),
+        "cutoff_kind": "dev_window" if dev_mode_enabled(env) else (
+            "weekend_end" if weekend["day_active"] else "night"
+        ),
+        "used_today": used_today,
+        "used_yesterday": used_yesterday,
+        "credits": credits,
+        "remaining": remaining,
+        "after_cutoff": not request_allowed,
+        "request_allowed": request_allowed,
+        "request_allowed_until": 0 if dev_mode_enabled(env) else int(at_dt.replace(
+            hour=22, minute=0, second=0, microsecond=0
+        ).timestamp()),
+        "unlimited": bool(weekend["day_active"]),
+        "budget": budget,
+        "weekend": weekend,
+    }
+
+
+def earned_max_duration_minutes(env: dict | None = None, at_ts: int | None = None) -> int:
+    env = env or {}
+    if dev_mode_enabled(env):
+        return max(PASS_MINIMUM_MINUTES, int(env.get("FOCUSGATE_DEV_DURATION_MINUTES", "10")))
+
+    current_dt = focusgate_datetime(at_ts)
+    current = current_dt.hour * 60 + current_dt.minute
+    if current < PASS_START_HOUR * 60 or current >= 22 * 60:
+        return 0
+    if weekend_policy(int(current_dt.timestamp()))["day_active"]:
+        # The whole daytime allowance is earned on weekends. The actual budget
+        # still deducts the opening delay and caps every lease at tonight's seal.
+        starts = current_dt.replace(hour=PASS_START_HOUR, minute=0, second=0, microsecond=0)
+        return max(0, (pass_cutoff_ts(int(current_dt.timestamp())) - int(starts.timestamp())) // 60)
+    if current < 8 * 60:
+        return 15
+    if current < 10 * 60:
+        return 30
+    if current < 14 * 60:
+        return 60
+    if current < 17 * 60 + 30:
+        return 120
+    return 180
+
+
+def pass_budget(env: dict, at_ts: int | None = None, policy_values: dict | None = None) -> dict:
+    at_ts = int(at_ts or now_ts())
+    values = policy_values or {}
+    weekend = values.get("weekend") or weekend_policy(at_ts)
+    today = focusgate_datetime(at_ts).date()
+    used_today = int(values.get("used_today", count_pass_requests_for_day(env["STATE_DB"], today)))
+    used_yesterday = int(values.get("used_yesterday", count_pass_requests_for_day(env["STATE_DB"], today - timedelta(days=1))))
+    credits = int(values.get("credits", min(PASS_MAX_CREDITS, PASS_DAILY_ALLOWANCE + (1 if used_yesterday == 0 else 0))))
+    remaining = int(values.get("remaining", max(0, credits - used_today)))
+    cutoff = int(values.get("cutoff", pass_cutoff_ts(at_ts)))
+    earned = earned_max_duration_minutes(env, at_ts)
+    unlimited = bool(weekend["day_active"])
+    request_allowed = bool(values.get("request_allowed", pass_request_allowed(at_ts, weekend) or (
+        dev_mode_enabled(env)
+    )))
+    state = read_state(env["STATE_DB"])
+    active_pass = (
+        state.get("mode", "locked") in {"pending", "open"}
+        and int(state.get("pass_expires_at", "0") or "0") > at_ts
+    )
+    opening_delay_seconds = int(
+        env.get("FOCUSGATE_DEV_DELAY_SECONDS", "3")
+        if dev_mode_enabled(env)
+        else env.get("PASS_DELAY_SECONDS", "120")
+    )
+    opening_delay_seconds = max(0, opening_delay_seconds)
+    seconds_available = max(0, cutoff - at_ts - opening_delay_seconds)
+    real_max = min(
+        earned,
+        ((seconds_available // 60) // PASS_STEP_MINUTES) * PASS_STEP_MINUTES,
+    )
+    available = (
+        not active_pass
+        and request_allowed
+        and real_max >= PASS_MINIMUM_MINUTES
+        and (unlimited or remaining > 0)
+    )
+    unavailable_reason = ""
+    if active_pass:
+        unavailable_reason = "pass_active"
+    elif at_ts >= cutoff:
+        unavailable_reason = "cutoff_reached"
+    elif not request_allowed:
+        unavailable_reason = "night_restriction"
+    elif real_max < PASS_MINIMUM_MINUTES:
+        unavailable_reason = "not_earned_yet"
+    elif not unlimited and remaining <= 0:
+        unavailable_reason = "credits_exhausted"
+
+    return {
+        "server_now": at_ts,
+        "credits_total": None if unlimited else credits,
+        "credits_remaining": None if unlimited else remaining,
+        "rollover_credit": (not unlimited) and used_yesterday == 0 and credits > PASS_DAILY_ALLOWANCE,
+        "earned_max_minutes": earned,
+        "minimum_minutes": PASS_MINIMUM_MINUTES,
+        "step_minutes": PASS_STEP_MINUTES,
+        "cutoff_at": cutoff,
+        "cutoff_kind": "dev_window" if dev_mode_enabled(env) else (
+            "weekend_end" if unlimited else "night"
+        ),
+        "unlimited": unlimited,
+        "until_cutoff_allowed": unlimited and request_allowed,
+        "normal_max_minutes": real_max,
+        "opening_delay_seconds": opening_delay_seconds,
+        "request_allowed_until": 0 if dev_mode_enabled(env) else int(focusgate_datetime(at_ts).replace(
+            hour=22, minute=0, second=0, microsecond=0
+        ).timestamp()),
+        "available": available,
+        "unavailable_reason": unavailable_reason,
+    }
+
+
+def print_pass_policy_denial(message: str, policy: dict) -> None:
+    print(f"FocusGate: {message}")
+    print(f"Pass credits: {policy['remaining']} remaining / {policy['credits']} today.")
+    print(f"Used today:   {policy['used_today']}")
+    print(f"Cutoff:       {policy['cutoff_time']}")
+
+
+
+PASS_CATEGORY_ORDER = ["social", "nsfw", "streaming", "gaming", "shopping"]
+
+
+def pass_categories(kind: str, selected: list[str] | None = None) -> list[str]:
+    if selected is not None:
+        if not selected or any(not isinstance(item, str) for item in selected):
+            raise ValueError("Pass categories must be a non-empty list of category names")
+        requested = [item.strip().lower() for item in selected]
+        if len(requested) != len(set(requested)) or any(item not in PASS_CATEGORY_ORDER for item in requested):
+            raise ValueError("Pass categories must be unique known category names")
+        return [item for item in PASS_CATEGORY_ORDER if item in requested]
+    if kind in {"total", "free"}:
+        return list(PASS_CATEGORY_ORDER)
+    if kind in PASS_CATEGORY_ORDER:
+        return [kind]
+    raise ValueError("Pass must be one of: total, social, nsfw, streaming, gaming, shopping")
+
+
+def calculate_duration_minutes(env: dict | None = None) -> int:
+    """Compatibility default for clients that do not send a duration."""
+    env = env or {}
+    at_ts = now_ts()
+    if "STATE_DB" not in env:
+        return earned_max_duration_minutes(env, at_ts)
+    budget = pass_budget(env, at_ts)
+    return int(budget["normal_max_minutes"])
+
+
+def pass_error(code: str, message: str) -> int:
+    print(f"FocusGateError:{code}:{message}")
+    return 2
+
+
+def normalize_requested_duration(
+    env: dict,
+    policy: dict,
+    requested_minutes: int | None,
+    until_cutoff: bool,
+) -> tuple[int, str]:
+    budget = policy["budget"]
+    if until_cutoff:
+        if not budget["until_cutoff_allowed"]:
+            raise ValueError("until_cutoff_not_allowed|El sello hasta el cierre automático no está disponible en este horario.")
+        seconds = max(0, int(budget["cutoff_at"]) - now_ts())
+        return max(1, (seconds + 59) // 60), "until_cutoff"
+
+    if requested_minutes is None:
+        # Backwards compatibility: legacy clients receive the former full allowance.
+        return calculate_duration_minutes(env), "legacy_max"
+
+    try:
+        requested = int(requested_minutes)
+    except (TypeError, ValueError):
+        raise ValueError("invalid_duration|La duración debe ser un número entero de minutos.")
+
+    minimum = int(budget["minimum_minutes"])
+    maximum = int(budget["normal_max_minutes"])
+    step = int(budget["step_minutes"])
+    if requested < minimum:
+        raise ValueError(f"duration_too_short|El mínimo disponible es {minimum} minutos.")
+    if requested % step != 0:
+        raise ValueError(f"invalid_duration_step|Elige la duración en pasos de {step} minutos.")
+    if requested > maximum:
+        earned = int(budget["earned_max_minutes"])
+        if requested <= earned and maximum < earned:
+            return maximum, "capped_by_cutoff"
+        raise ValueError(f"duration_above_budget|Tu máximo ganado ahora es {maximum} minutos.")
+    return requested, "chosen"
+
+
+def request_pass(
+    kind: str,
+    reason: str,
+    requested_minutes: int | None = None,
+    until_cutoff: bool = False,
+    request_id: str = "",
+    selected_categories: list[str] | None = None,
+) -> int:
+    env = load_env(CONFIG_PATH)
+    try:
+        cats = pass_categories(kind, selected_categories)
+    except ValueError as error:
+        return pass_error("invalid_pass_categories", str(error))
+    cats_str = ",".join(cats)
+
+    started = now_ts()
+    if request_id and pass_request_id_exists(env["STATE_DB"], request_id):
+        print("FocusGate: request already accepted; returning the existing pass state.")
+        return 0
+
+    # Reconcile an expired pass or legacy automatic opening before issuing
+    # another lease. This prevents an old category set leaking into a new pass.
+    expire()
+
+    state = read_state(env["STATE_DB"])
+    current_mode = state.get("mode", "locked")
+    current_expires = int(state.get("pass_expires_at", "0") or "0")
+
+    if current_mode in {"pending", "open"} and current_expires > started:
+        print("FocusGate: pass already active or pending.")
+        print("Use 'friction status' or 'friction seal' first.")
+        return 1
+
+    policy = pass_policy(env, started)
+
+    if not policy["request_allowed"]:
+        local_started = focusgate_datetime(started)
+        if local_started.hour >= 22 or local_started.hour < 6:
+            return pass_error("night_restriction", "No se pueden pedir passes entre las 22:00 y las 06:00.")
+        return pass_error("pass_unavailable", "El horario no permite solicitar un pass.")
+
+    if policy["remaining"] <= 0 and not policy["unlimited"]:
+        print_pass_policy_denial("daily pass limit reached.", policy)
+        return 1
+
+    if not policy["budget"]["available"]:
+        return pass_error("pass_unavailable", "El cronógrafo todavía no tiene tiempo disponible.")
+
+    try:
+        duration, duration_mode = normalize_requested_duration(
+            env, policy, requested_minutes, until_cutoff
+        )
+    except ValueError as error:
+        code, message = str(error).split("|", 1)
+        return pass_error(code, message)
+    if env.get("FOCUSGATE_DEV_MODE", "0") == "1":
+        delay = int(env.get("FOCUSGATE_DEV_DELAY_SECONDS", "3"))
+    else:
+        delay = int(env.get("PASS_DELAY_SECONDS", "120"))
+
+    opens = started + delay
+    cutoff = int(policy["cutoff_ts"])
+
+    if opens >= cutoff:
+        print_pass_policy_denial("pass would open after the 22:30 cutoff.", policy)
+        return 1
+
+    requested_expires = opens + duration * 60
+    expires = min(requested_expires, cutoff)
+    duration = max(1, int((expires - opens + 59) // 60))
+
+    if expires <= opens:
+        print_pass_policy_denial("pass has no valid time before the 22:30 cutoff.", policy)
+        return 1
+
+    with open(LOCK_PATH, "w", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+
+        if request_id and pass_request_id_exists(env["STATE_DB"], request_id):
+            print("FocusGate: request already accepted; returning the existing pass state.")
+            return 0
+
+        state = read_state(env["STATE_DB"])
+        current_mode = state.get("mode", "locked")
+        current_expires = int(state.get("pass_expires_at", "0") or "0")
+
+        if current_mode in {"pending", "open"} and current_expires > started:
+            print("FocusGate: pass already active or pending.")
+            print("Use 'friction status' or 'friction seal' first.")
+            return 1
+
+        policy = pass_policy(env, started)
+        if not policy["request_allowed"]:
+            local_started = focusgate_datetime(started)
+            if local_started.hour >= 22 or local_started.hour < 6:
+                return pass_error("night_restriction", "No se pueden pedir passes entre las 22:00 y las 06:00.")
+            return pass_error("pass_unavailable", "El horario no permite solicitar un pass.")
+
+        if policy["remaining"] <= 0 and not policy["unlimited"]:
+            print_pass_policy_denial("daily pass limit reached.", policy)
+            return 1
+
+        try:
+            duration, duration_mode = normalize_requested_duration(
+                env, policy, requested_minutes, until_cutoff
+            )
+        except ValueError as error:
+            code, message = str(error).split("|", 1)
+            return pass_error(code, message)
+
+        requested_expires = opens + duration * 60
+        expires = min(requested_expires, int(policy["cutoff_ts"]))
+        duration = max(1, int((expires - opens + 59) // 60))
+
+        con = sqlite3.connect(env["STATE_DB"])
+        try:
+            con.execute("BEGIN")
+            state_set(con, "mode", "pending")
+            state_set(con, "categories", cats_str)
+            state_set(con, "pass_started_at", str(started))
+            state_set(con, "pass_opens_at", str(opens))
+            state_set(con, "pass_expires_at", str(expires))
+
+            if state.get("first_pass_date", "") != today_str():
+                state_set(con, "first_pass_date", today_str())
+                state_set(con, "first_pass_at", str(started))
+
+            detail_bits = [
+                f"opens_at={opens}",
+                f"expires_at={expires}",
+                f"delay_seconds={delay}",
+                f"cutoff_ts={cutoff}",
+                f"credits={policy['credits']}",
+                f"used_today={policy['used_today']}",
+                f"remaining_after={max(0, policy['remaining'] - 1)}",
+                f"requested_minutes={requested_minutes if requested_minutes is not None else 'legacy'}",
+                f"granted_minutes={duration}",
+                f"earned_max_minutes={policy['budget']['earned_max_minutes']}",
+                f"duration_mode={duration_mode}",
+            ]
+            if request_id:
+                detail_bits.append(f"request_id={request_id[:80]}")
+            if requested_expires > cutoff:
+                detail_bits.append("capped_by_cutoff=1")
+
+            log_event(
+                con,
+                "pass_requested",
+                mode="pending",
+                categories=cats_str,
+                duration_minutes=duration,
+                reason=reason,
+                details="; ".join(detail_bits),
+            )
+            con.commit()
+        except Exception:
+            con.rollback()
+            raise
+        finally:
+            con.close()
+
+    try:
+        schedule_pending_open(opens)
+    except OSError as error:
+        # The minute timer is intentionally retained as a recovery path.
+        print(f"FocusGate: exact opener unavailable; timer fallback active: {error}", file=sys.stderr)
+
+    cap_label = fmt_ts(cutoff)
+    cap_note = f" · capped at {cap_label}" if requested_expires > cutoff else ""
+    notify(
+        env,
+        "FocusGate: pass solicitado",
+        f"{cats_str} pass solicitado. Abre {fmt_ts(opens)} y termina {fmt_ts(expires)}{cap_note}. Motivo: {reason or '-'}",
+        "default",
+    )
+
+    print("FocusGate: pass requested.")
+    print(f"Type:        {kind}")
+    print(f"Categories:  {cats_str}")
+    print(f"Reason:      {reason or '-'}")
+    print(f"Opens at:    {fmt_ts(opens)}")
+    print(f"Expires at:  {fmt_ts(expires)}{cap_note}")
+    print(f"Duration:    {duration} min")
+    if policy["unlimited"]:
+        print(f"Weekend:     no keys consumed; pass ends at {fmt_ts(cutoff)}")
+    else:
+        print(f"Credits:     {max(0, policy['remaining'] - 1)} remaining after this request / {policy['credits']} today")
+    print()
+    print("Note: Pi-hole has NOT been opened yet. 'friction expire' will open it after the delay.")
+
+    return 0
+
+
+
+
+def category_ids_for(env: dict, categories: str) -> list[int]:
+    ids = adlist_ids(env)
+    cats = [c.strip() for c in categories.split(",") if c.strip()]
+    return [ids[c] for c in cats if c in ids]
+
+
+
+def seal_without_lock(env: dict, details: str = "Expire seal") -> int:
+    print("FocusGate: sealing pass access...")
+    con = sqlite3.connect(env["STATE_DB"])
+    try:
+        con.execute("BEGIN")
+        state_set(con, "mode", "locked")
+        state_set(con, "categories", "")
+        state_set(con, "pass_started_at", "0")
+        state_set(con, "pass_opens_at", "0")
+        state_set(con, "pass_expires_at", "0")
+        state_set(con, "weekend_auto", "0")
+        log_event(con, "seal", mode="locked", categories="", details=details)
+        con.commit()
+    except Exception:
+        con.rollback()
+        raise
+    finally:
+        con.close()
+
+    reconcile_network_access(env, read_state(env["STATE_DB"]), now_ts())
+
+    notify(
+        env,
+        "FocusGate: sealed",
+        "Pase cerrado. Se conservan las franjas del horario semanal.",
+        "default",
+    )
+
+    print("FocusGate: sealed. Mode is now locked.")
+    return 0
+
+
+def expire() -> int:
+    env = load_env(CONFIG_PATH)
+    with open(LOCK_PATH, "w", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+
+        state = read_state(env["STATE_DB"])
+        mode = state.get("mode", "locked")
+        categories = state.get("categories", "")
+        opens_at = int(state.get("pass_opens_at", "0") or "0")
+        expires_at = int(state.get("pass_expires_at", "0") or "0")
+        now = now_ts()
+
+        # Upgrades must not preserve access that the user never requested.
+        # Old detached weekend timers may still call expire safely.
+        if state.get("weekend_auto", "0") == "1":
+            return seal_without_lock(env, details="Retired automatic weekend access")
+
+        if mode == "locked":
+            reconcile_network_access(env, state, now)
+            print("FocusGate: pass locked; schedule reconciled.")
+            return 0
+
+        cutoff = effective_pass_cutoff_ts(env, now)
+        # A pass created on the previous day must keep that day's seal. Using
+        # only today's cutoff can accidentally extend a stale Saturday pass to
+        # Sunday 22:00 after an upgrade or a missed timer.
+        if not dev_mode_enabled(env) and mode in {"pending", "open"}:
+            pass_started_at = int(state.get("pass_started_at", "0") or "0")
+            if pass_started_at > 0:
+                cutoff = min(
+                    cutoff,
+                    effective_pass_cutoff_ts(env, pass_started_at),
+                )
+
+        if now >= cutoff:
+            print("FocusGate: active cutoff reached. Sealing.")
+            return seal_without_lock(env, details="Active cutoff safety seal")
+
+        if mode == "pending":
+            if opens_at >= cutoff:
+                print("FocusGate: pending pass opens after active cutoff. Sealing.")
+                return seal_without_lock(env, details="Pending pass crossed active cutoff")
+
+            if expires_at > cutoff:
+                expires_at = cutoff
+                con = sqlite3.connect(env["STATE_DB"])
+                try:
+                    con.execute("BEGIN")
+                    state_set(con, "pass_expires_at", str(cutoff))
+                    log_event(con, "pass_capped", mode="pending", categories=categories,
+                              details=f"expires_at={cutoff}; reason=active_cutoff")
+                    con.commit()
+                except Exception:
+                    con.rollback()
+                    raise
+                finally:
+                    con.close()
+
+            if now < opens_at:
+                reconcile_network_access(env, state, now)
+                print(f"FocusGate: pass pending. Opens at {fmt_ts(opens_at)}.")
+                return 0
+
+            ids = category_ids_for(env, categories)
+            if not ids:
+                print("FocusGate: no valid categories to open. Sealing for safety.")
+                return seal_without_lock(env, details="Expire safety seal")
+
+            print(f"FocusGate: opening pass for categories: {categories}")
+            con = sqlite3.connect(env["STATE_DB"])
+            try:
+                con.execute("BEGIN")
+                state_set(con, "mode", "open")
+                state_set(con, "weekend_auto", "0")
+                log_event(con, "pass_opened", mode="open", categories=categories,
+                          details=f"expires_at={expires_at}")
+                con.commit()
+            except Exception:
+                con.rollback()
+                raise
+            finally:
+                con.close()
+
+            reconcile_network_access(env, read_state(env["STATE_DB"]), now)
+            notify(env, "FocusGate: pass abierto",
+                   f"Abierto: {categories}. Termina {fmt_ts(expires_at)}.", "default")
+            print(f"FocusGate: pass open until {fmt_ts(expires_at)}.")
+            return 0
+
+        if mode == "open":
+            if expires_at > cutoff:
+                expires_at = cutoff
+                con = sqlite3.connect(env["STATE_DB"])
+                try:
+                    con.execute("BEGIN")
+                    state_set(con, "pass_expires_at", str(cutoff))
+                    log_event(con, "pass_capped", mode="open", categories=categories,
+                              details=f"expires_at={cutoff}; reason=active_cutoff")
+                    con.commit()
+                except Exception:
+                    con.rollback()
+                    raise
+                finally:
+                    con.close()
+
+            if now < expires_at:
+                reconcile_network_access(env, state, now)
+                print(f"FocusGate: pass still open until {fmt_ts(expires_at)}.")
+                return 0
+
+            print("FocusGate: pass expired. Sealing.")
+            return seal_without_lock(env, details="Expire safety seal")
+
+        print(f"FocusGate: unknown mode '{mode}'. Sealing for safety.")
+        return seal_without_lock(env, details="Expire safety seal")
+
+
+
+
+def today_events(db_path: str) -> list[dict]:
+    start, end = day_bounds(focusgate_datetime().date())
+
+    con = sqlite3.connect(db_path)
+    try:
+        rows = con.execute(
+            """
+            SELECT id, ts, event, mode, categories, duration_minutes, reason, details
+            FROM events
+            WHERE ts >= ? AND ts < ?
+            ORDER BY ts ASC
+            """,
+            (start, end),
+        ).fetchall()
+
+        return [
+            {
+                "id": r[0],
+                "ts": r[1],
+                "event": r[2],
+                "mode": r[3],
+                "categories": r[4] or "",
+                "duration_minutes": r[5],
+                "reason": r[6] or "",
+                "details": r[7] or "",
+            }
+            for r in rows
+        ]
+    finally:
+        con.close()
+
+
+def compute_rewards(db_path: str) -> dict:
+    events = today_events(db_path)
+    requested = [e for e in events if e["event"] == "pass_requested"]
+
+    first = requested[0] if requested else None
+    first_ts = first["ts"] if first else 0
+    first_time = focusgate_datetime(first_ts) if first_ts else None
+
+    used_categories = set()
+    for e in requested:
+        for c in e["categories"].split(","):
+            c = c.strip()
+            if c:
+                used_categories.add(c)
+
+    full_lock_day = first is None
+    no_shop_day = "shopping" not in used_categories
+    morning_lock = True
+    deep_start = True
+    clean_afternoon = False
+
+    if first_time:
+        minutes = first_time.hour * 60 + first_time.minute
+        morning_lock = minutes >= 10 * 60
+        deep_start = minutes >= 14 * 60
+        clean_afternoon = minutes >= 17 * 60 + 30
+
+    bonus = 0
+    if first_time:
+        minutes = first_time.hour * 60 + first_time.minute
+        if minutes >= 17 * 60 + 30:
+            bonus = 30
+        elif minutes >= 14 * 60:
+            bonus = 15
+
+    badges = {
+        "Morning Lock": morning_lock,
+        "Deep Start": deep_start,
+        "Clean Afternoon": clean_afternoon,
+        "No-Shop Day": no_shop_day,
+        "Full Lock Day": full_lock_day,
+    }
+
+    return {
+        "date": today_str(),
+        "first_pass_at": first_ts,
+        "first_pass_time": fmt_ts(first_ts),
+        "pass_requests_today": len(requested),
+        "used_categories": sorted(used_categories),
+        "badges": badges,
+        "bonus_minutes": bonus,
+        "max_bonus_minutes": 30,
+    }
+
+
+
+def quest_date_bounds(days_back: int = 0) -> tuple[int, int]:
+    day = focusgate_datetime().date() - timedelta(days=days_back)
+    return day_bounds(day)
+
+
+def quest_range_bounds(days: int) -> tuple[int, int]:
+    now = focusgate_datetime()
+    start_day = now.date() - timedelta(days=days - 1)
+    start, _ = day_bounds(start_day)
+    return start, int(now.timestamp())
+
+
+
+def quest_first_event_ts(db_path: str) -> int:
+    con = sqlite3.connect(db_path)
+    try:
+        row = con.execute("SELECT MIN(ts) FROM events").fetchone()
+        return int(row[0] or 0)
+    finally:
+        con.close()
+
+
+def quest_is_active_day(first_ts: int, days_back: int) -> bool:
+    if days_back == 0:
+        return True
+    if not first_ts:
+        return False
+    start, end = quest_date_bounds(days_back)
+    return end > first_ts
+
+
+def quest_fetch_events(db_path: str, start_ts: int, end_ts: int) -> list[dict]:
+    con = sqlite3.connect(db_path)
+    con.row_factory = sqlite3.Row
+    try:
+        rows = con.execute(
+            """
+            SELECT id, ts, event, mode, categories, duration_minutes, reason, details
+            FROM events
+            WHERE ts >= ? AND ts < ?
+            ORDER BY ts ASC
+            """,
+            (start_ts, end_ts),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        con.close()
+
+
+def quest_categories(event: dict) -> set[str]:
+    raw = event.get("categories") or ""
+    return {x.strip() for x in raw.split(",") if x.strip()}
+
+
+def quest_pass_requests(events: list[dict]) -> list[dict]:
+    return [e for e in events if e.get("event") == "pass_requested"]
+
+
+def quest_pass_opened(events: list[dict]) -> list[dict]:
+    return [e for e in events if e.get("event") == "pass_opened"]
+
+
+def quest_seals(events: list[dict]) -> list[dict]:
+    return [e for e in events if e.get("event") == "seal"]
+
+
+def quest_first_pass_ts(events: list[dict]) -> int:
+    req = quest_pass_requests(events)
+    return int(req[0]["ts"]) if req else 0
+
+
+def quest_has_pass_before(events: list[dict], hour: int, minute: int = 0) -> bool:
+    for e in quest_pass_requests(events):
+        dt = focusgate_datetime(int(e["ts"]))
+        if (dt.hour, dt.minute) < (hour, minute):
+            return True
+    return False
+
+
+def quest_has_category(events: list[dict], category: str) -> bool:
+    for e in quest_pass_requests(events):
+        if category in quest_categories(e):
+            return True
+    return False
+
+
+def quest_intentional_requests(events: list[dict]) -> int:
+    count = 0
+    for e in quest_pass_requests(events):
+        reason = str(e.get("reason") or "").strip()
+        if reason and reason != "-":
+            count += 1
+    return count
+
+
+def quest_clean_seals(events: list[dict]) -> int:
+    # V1 simple: contar seals manuales del día/rango. Luego podemos distinguir auto-expire vs manual mejor.
+    return len(quest_seals(events))
+
+
+def quest_day_summary(db_path: str, days_back: int = 0) -> dict:
+    start, end = quest_date_bounds(days_back)
+    events = quest_fetch_events(db_path, start, end)
+    req = quest_pass_requests(events)
+    first = quest_first_pass_ts(events)
+
+    return {
+        "date_offset": days_back,
+        "events": events,
+        "pass_requests": len(req),
+        "first_pass_ts": first,
+        "morning_lock": not quest_has_pass_before(events, 10, 0),
+        "deep_start": not quest_has_pass_before(events, 14, 0),
+        "clean_afternoon": (not first) or (first and not quest_has_pass_before(events, 17, 30)),
+        "no_shop_day": not quest_has_category(events, "shopping"),
+        "full_lock_day": len(req) == 0,
+        "intentional_requests": quest_intentional_requests(events),
+        "clean_seals": quest_clean_seals(events),
+    }
+
+
+
+def quest_reviews(events: list[dict]) -> list[dict]:
+    return [e for e in events if e.get("event") == "pass_reviewed"]
+
+
+def quest_review_outcome(event: dict) -> str:
+    details = str(event.get("details") or "")
+    for part in details.split(";"):
+        part = part.strip()
+        if part.startswith("outcome="):
+            return part.split("=", 1)[1].strip()
+    return ""
+
+
+def quest_review_count(events: list[dict], outcome: str) -> int:
+    return sum(1 for e in quest_reviews(events) if quest_review_outcome(e) == outcome)
+
+
+def quest_progress_item(kind: str, title: str, description: str, icon: str, current: int, goal: int, tier: str = "common") -> dict:
+    current = int(current)
+    goal = max(1, int(goal))
+    return {
+        "kind": kind,
+        "title": title,
+        "description": description,
+        "icon": icon,
+        "current": current,
+        "goal": goal,
+        "progress": min(1.0, current / goal),
+        "complete": current >= goal,
+        "tier": tier,
+    }
+
+
+def compute_quests(db_path: str) -> dict:
+    today_data = quest_day_summary(db_path, 0)
+    first_ts = quest_first_event_ts(db_path)
+
+    week_days = [
+        quest_day_summary(db_path, i)
+        for i in range(0, 7)
+        if quest_is_active_day(first_ts, i)
+    ]
+
+    season_start, season_end = quest_range_bounds(28)
+    season_events = quest_fetch_events(db_path, season_start, season_end)
+
+    season_days = [
+        quest_day_summary(db_path, i)
+        for i in range(0, 28)
+        if quest_is_active_day(first_ts, i)
+    ]
+
+    today_reviews_yes = quest_review_count(today_data["events"], "intentional")
+    today_reviews_mixed = quest_review_count(today_data["events"], "mixed")
+    today_reviews_auto = quest_review_count(today_data["events"], "autopilot")
+
+    protected_mornings = sum(1 for d in week_days if d["morning_lock"])
+    deep_starts = sum(1 for d in week_days if d["deep_start"])
+    no_shop_days = sum(1 for d in week_days if d["no_shop_day"])
+    full_lock_days = sum(1 for d in week_days if d["full_lock_day"])
+    intentional_week = sum(d["intentional_requests"] for d in week_days)
+    clean_seals_week = sum(d["clean_seals"] for d in week_days)
+
+    week_events = []
+    for d in week_days:
+        week_events.extend(d["events"])
+
+    intentional_wins_week = quest_review_count(week_events, "intentional")
+    autopilot_noticed_week = quest_review_count(week_events, "autopilot")
+
+    season_morning_locks = sum(1 for d in season_days if d["morning_lock"])
+    season_deep_starts = sum(1 for d in season_days if d["deep_start"])
+    season_no_shop = sum(1 for d in season_days if d["no_shop_day"])
+    season_full_lock = sum(1 for d in season_days if d["full_lock_day"])
+    season_intentional = quest_intentional_requests(season_events)
+    season_clean_seals = quest_clean_seals(season_events)
+
+    intentional_wins_season = quest_review_count(season_events, "intentional")
+    autopilot_noticed_season = quest_review_count(season_events, "autopilot")
+
+    daily = [
+        quest_progress_item(
+            "daily",
+            "Frost Start",
+            "No abrir ningún pass antes de las 10:00.",
+            "❄",
+            1 if today_data["morning_lock"] else 0,
+            1,
+            "common",
+        ),
+        quest_progress_item(
+            "daily",
+            "Deep Start",
+            "Mantener FocusGate sellado hasta las 14:00.",
+            "🜁",
+            1 if today_data["deep_start"] else 0,
+            1,
+            "rare",
+        ),
+        quest_progress_item(
+            "daily",
+            "Intentional Win",
+            "Cerrar un pass y marcar que sí lo usaste como querías.",
+            "☉",
+            today_reviews_yes,
+            1,
+            "rare",
+        ),
+        quest_progress_item(
+            "daily",
+            "Autopilot Noticed",
+            "Reconocer un pass en piloto automático también cuenta como conciencia.",
+            "◇",
+            today_reviews_auto,
+            1,
+            "common",
+        ),
+        quest_progress_item(
+            "daily",
+            "No-Shop Day",
+            "No abrir compras hoy.",
+            "⬡",
+            1 if today_data["no_shop_day"] else 0,
+            1,
+            "rare",
+        ),
+        quest_progress_item(
+            "daily",
+            "Full Lock Day",
+            "Día completo sin abrir pass.",
+            "✦",
+            1 if today_data["full_lock_day"] else 0,
+            1,
+            "epic",
+        ),
+    ]
+
+    weekly = [
+        quest_progress_item("weekly", "4 Protected Mornings", "Cuatro días sin pass antes de las 10:00.", "❄", protected_mornings, 4, "rare"),
+        quest_progress_item("weekly", "3 Deep Starts", "Tres días protegiendo el inicio profundo.", "🜁", deep_starts, 3, "rare"),
+        quest_progress_item("weekly", "3 No-Shop Days", "Tres días sin compras impulsivas.", "⬡", no_shop_days, 3, "rare"),
+        quest_progress_item("weekly", "3 Intentional Wins", "Tres descansos revisados como usados con intención.", "☉", intentional_wins_week, 3, "rare"),
+        quest_progress_item("weekly", "2 Autopilot Notices", "Dos momentos donde detectaste piloto automático sin negarlo.", "◇", autopilot_noticed_week, 2, "common"),
+        quest_progress_item("weekly", "2 Clean Seals", "Cerrar manualmente dos veces antes de seguir en piloto automático.", "◇", clean_seals_week, 2, "epic"),
+    ]
+
+    season = {
+        "name": "Season 1: Frostbound Attention",
+        "description": "Una temporada de 28 días para proteger mañanas, reducir escapes automáticos y descansar con intención.",
+        "days": 28,
+        "quests": [
+            quest_progress_item("season", "20 Morning Locks", "Veinte mañanas protegidas antes de las 10:00.", "❄", season_morning_locks, 20, "epic"),
+            quest_progress_item("season", "12 Deep Starts", "Doce días manteniendo FocusGate sellado hasta las 14:00.", "🜁", season_deep_starts, 12, "epic"),
+            quest_progress_item("season", "12 No-Shop Days", "Doce días sin abrir shopping.", "⬡", season_no_shop, 12, "rare"),
+            quest_progress_item("season", "20 Clean Rests", "Veinte passes revisados como descansos intencionales.", "☉", intentional_wins_season, 20, "rare"),
+            quest_progress_item("season", "8 Autopilot Notices", "Ocho momentos donde detectaste piloto automático y lo registraste.", "◇", autopilot_noticed_season, 8, "rare"),
+            quest_progress_item("season", "8 Clean Seals", "Ocho cierres conscientes manuales.", "◇", season_clean_seals, 8, "legendary"),
+            quest_progress_item("season", "5 Full Lock Days", "Cinco días completos protegidos.", "✦", season_full_lock, 5, "legendary"),
+        ],
+    }
+
+    all_items = daily + weekly + season["quests"]
+    total_goal = sum(i["goal"] for i in all_items)
+    total_current = sum(min(i["current"], i["goal"]) for i in all_items)
+
+    return {
+        "name": "FocusGate Quests",
+        "date": today_str(),
+        "daily": daily,
+        "weekly": weekly,
+        "season": season,
+        "summary": {
+            "completed_daily": sum(1 for q in daily if q["complete"]),
+            "total_daily": len(daily),
+            "completed_weekly": sum(1 for q in weekly if q["complete"]),
+            "total_weekly": len(weekly),
+            "completed_season": sum(1 for q in season["quests"] if q["complete"]),
+            "total_season": len(season["quests"]),
+            "overall_progress": min(1.0, total_current / max(1, total_goal)),
+        },
+    }
+
+
+def print_quest_group(title: str, quests: list[dict]) -> None:
+    print(title)
+    print("-" * len(title))
+    for q in quests:
+        mark = "✓" if q["complete"] else "·"
+        pct = int(q["progress"] * 100)
+        print(f"{mark} {q['icon']} {q['title']} [{q['current']}/{q['goal']}] {pct}%")
+        print(f"   {q['description']}")
+    print()
+
+
+
+def compute_focus_score(db_path: str) -> dict:
+    today = quest_day_summary(db_path, 0)
+    events = today["events"]
+    requests = quest_pass_requests(events)
+    seals = quest_seals(events)
+
+    used_categories = set()
+    for e in requests:
+        used_categories |= quest_categories(e)
+
+    pass_count = len(requests)
+    intentional_count = today["intentional_requests"]
+
+    review_yes = quest_review_count(events, "intentional")
+    review_mixed = quest_review_count(events, "mixed")
+    review_auto = quest_review_count(events, "autopilot")
+    review_total = review_yes + review_mixed + review_auto
+
+    score = 50
+    signals = []
+    cautions = []
+
+    if today["morning_lock"]:
+        score += 15
+        signals.append("Protegiste tu mañana.")
+    else:
+        cautions.append("Hubo un pass antes de las 10:00.")
+
+    if today["deep_start"]:
+        score += 15
+        signals.append("Mantuviste un inicio profundo.")
+    else:
+        cautions.append("El inicio profundo se abrió antes de las 14:00.")
+
+    if today["clean_afternoon"]:
+        score += 10
+        signals.append("Tu primer pass llegó tarde: buena fricción.")
+    else:
+        cautions.append("El primer pass llegó antes de la tarde limpia.")
+
+    if today["no_shop_day"]:
+        score += 10
+        signals.append("No abriste compras hoy.")
+    else:
+        score -= 10
+        cautions.append("Shopping rompió No-Shop Day.")
+
+    if review_yes:
+        score += min(15, review_yes * 8)
+        signals.append(f"Registraste {review_yes} descanso(s) usado(s) con intención.")
+
+    if review_mixed:
+        signals.append(f"Registraste {review_mixed} review(s) mixtas: eso también es aprendizaje.")
+
+    if review_auto:
+        score -= min(10, review_auto * 5)
+        cautions.append(f"Detectaste {review_auto} momento(s) en piloto automático.")
+
+    if pass_count > 0 and intentional_count == pass_count:
+        score += 5
+        signals.append(f"Todos tus passes tuvieron intención escrita ({intentional_count}/{pass_count}).")
+    elif pass_count > 0:
+        cautions.append(f"Algunos passes no tuvieron intención clara ({intentional_count}/{pass_count}).")
+    else:
+        signals.append("No necesitaste abrir ningún pass.")
+
+    if seals:
+        score += 5
+        signals.append(f"Cerraste FocusGate {len(seals)} veces.")
+
+    if "shopping" in used_categories:
+        score -= 10
+
+    if used_categories:
+        category_penalty = min(10, len(used_categories) * 2)
+        score -= category_penalty
+        cautions.append(
+            f"Usaste {len(used_categories)} categoría(s) de passes: −{category_penalty} puntos."
+        )
+
+    if pass_count >= 5:
+        score -= 5
+        cautions.append("Hubo muchos pass requests hoy.")
+
+    score = max(0, min(100, score))
+
+    if score >= 85:
+        mood = "Excelente dirección."
+        title = "Strong Focus Day"
+    elif score >= 70:
+        mood = "Buen día de autocontrol."
+        title = "Stable Focus Day"
+    elif score >= 50:
+        mood = "Día mixto, todavía recuperable."
+        title = "Mixed Focus Day"
+    else:
+        mood = "Día con mucha fuga de atención. Reset suave, no drama."
+        title = "Recovery Day"
+
+    # Máximo 3 bullets para UI; el resto queda en detail.
+    highlights = signals[:3]
+    if len(highlights) < 3:
+        highlights += cautions[: 3 - len(highlights)]
+
+    return {
+        "name": "Focus Score",
+        "date": today_str(),
+        "score": score,
+        "title": title,
+        "mood": mood,
+        "pass_requests": pass_count,
+        "intentional_requests": intentional_count,
+        "review_yes": review_yes,
+        "review_mixed": review_mixed,
+        "review_auto": review_auto,
+        "review_total": review_total,
+        "seals": len(seals),
+        "used_categories": sorted(used_categories),
+        "highlights": highlights,
+        "signals": signals,
+        "cautions": cautions,
+        "metrics": {
+            "morning_lock": today["morning_lock"],
+            "deep_start": today["deep_start"],
+            "clean_afternoon": today["clean_afternoon"],
+            "no_shop_day": today["no_shop_day"],
+            "full_lock_day": today["full_lock_day"],
+        },
+    }
+
+
+
+def review_pass(outcome: str, note: str = "") -> int:
+    import sqlite3
+    import time
+
+    valid = {
+        "yes": "intentional",
+        "mixed": "mixed",
+        "auto": "autopilot",
+    }
+
+    if outcome not in valid:
+        print("Usage: friction review yes|mixed|auto [note]")
+        return 2
+
+    env = load_env(CONFIG_PATH)
+    db_path = env["STATE_DB"]
+
+    con = sqlite3.connect(db_path)
+    try:
+        rows = con.execute("SELECT key, value FROM state").fetchall()
+        state = {k: v for k, v in rows}
+
+        cats = state.get("categories", "")
+        mode = state.get("mode", "locked")
+
+        details = f"outcome={valid[outcome]}; raw={outcome}"
+
+        con.execute(
+            """
+            INSERT INTO events(ts, event, mode, categories, duration_minutes, reason, details)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                int(time.time()),
+                "pass_reviewed",
+                mode,
+                cats,
+                None,
+                note.strip(),
+                details,
+            ),
+        )
+
+        con.commit()
+
+        labels = {
+            "yes": "Intentional win recorded.",
+            "mixed": "Mixed pass review recorded.",
+            "auto": "Autopilot pass review recorded.",
+        }
+
+        print(f"FocusGate: {labels[outcome]}")
+        if note.strip():
+            print(f"Note: {note.strip()}")
+
+        return 0
+    finally:
+        con.close()
+
+
+def review_json() -> int:
+    env = load_env(CONFIG_PATH)
+    db_path = env["STATE_DB"]
+
+    con = sqlite3.connect(db_path)
+    con.row_factory = sqlite3.Row
+    try:
+        rows = con.execute(
+            """
+            SELECT id, ts, event, mode, categories, reason, details
+            FROM events
+            WHERE event = 'pass_reviewed'
+            ORDER BY id DESC
+            LIMIT 20
+            """
+        ).fetchall()
+
+        data = [dict(r) for r in rows]
+        print(json.dumps({"reviews": data}, ensure_ascii=False, indent=2))
+        return 0
+    finally:
+        con.close()
+
+
+def score() -> int:
+    env = load_env(CONFIG_PATH)
+    data = compute_focus_score(env["STATE_DB"])
+
+    print("FocusGate Score")
+    print("===============")
+    print(f"Date:   {data['date']}")
+    print(f"Score:  {data['score']}/100")
+    print(f"Title:  {data['title']}")
+    print(f"Mood:   {data['mood']}")
+    print()
+
+    print("Highlights")
+    print("----------")
+    for item in data["highlights"]:
+        print(f"• {item}")
+
+    if data["cautions"]:
+        print()
+        print("Cautions")
+        print("--------")
+        for item in data["cautions"]:
+            print(f"• {item}")
+
+    return 0
+
+
+def score_json() -> int:
+    env = load_env(CONFIG_PATH)
+    print(json.dumps(compute_focus_score(env["STATE_DB"]), ensure_ascii=False, indent=2))
+    return 0
+
+
+def quests() -> int:
+    env = load_env(CONFIG_PATH)
+    data = compute_quests(env["STATE_DB"])
+
+    print("FocusGate Quests")
+    print("================")
+    print(f"Date: {data['date']}")
+    print(f"Season: {data['season']['name']}")
+    print(f"Overall: {int(data['summary']['overall_progress'] * 100)}%")
+    print()
+
+    print_quest_group("Daily Quests", data["daily"])
+    print_quest_group("Weekly Quests", data["weekly"])
+
+    print("Season Quests")
+    print("-------------")
+    print(data["season"]["description"])
+    for q in data["season"]["quests"]:
+        mark = "✓" if q["complete"] else "·"
+        pct = int(q["progress"] * 100)
+        print(f"{mark} {q['icon']} {q['title']} [{q['current']}/{q['goal']}] {pct}%")
+        print(f"   {q['description']}")
+
+    return 0
+
+
+def quests_json() -> int:
+    env = load_env(CONFIG_PATH)
+    print(json.dumps(compute_quests(env["STATE_DB"]), ensure_ascii=False, indent=2))
+    return 0
+
+
+
+def cancel_pending() -> int:
+    import sqlite3
+    import time
+
+    env = load_env(CONFIG_PATH)
+    db_path = env["STATE_DB"]
+
+    con = sqlite3.connect(db_path)
+    try:
+        rows = con.execute("SELECT key, value FROM state").fetchall()
+        state = {k: v for k, v in rows}
+
+        mode = state.get("mode", "locked")
+        cats = state.get("categories", "")
+
+        if mode != "pending":
+            print("FocusGate: no pending pass to cancel.")
+            if mode == "open":
+                print("Tip: pass is already open. Use 'friction seal' to close it.")
+            return 0
+
+        updates = {
+            "mode": "locked",
+            "categories": "",
+            "pass_started_at": "0",
+            "pass_opens_at": "0",
+            "pass_expires_at": "0",
+        }
+
+        for key, value in updates.items():
+            con.execute(
+                """
+                INSERT INTO state(key, value)
+                VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                """,
+                (key, value),
+            )
+
+        con.execute(
+            """
+            INSERT INTO events(ts, event, mode, categories, duration_minutes, reason, details)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                int(time.time()),
+                "pass_cancelled",
+                "locked",
+                cats,
+                None,
+                "",
+                "Pending pass cancelled before opening",
+            ),
+        )
+
+        con.commit()
+
+        print("FocusGate: pending pass cancelled. Gate remains locked.")
+        if cats:
+            print(f"Cancelled categories: {cats}")
+
+        return 0
+    finally:
+        con.close()
+
+
+def rewards() -> int:
+    env = load_env(CONFIG_PATH)
+    r = compute_rewards(env["STATE_DB"])
+
+    print("FocusGate Rewards")
+    print("=================")
+    print(f"Today:              {r['date']}")
+    print(f"First pass:         {r['first_pass_time']}")
+    print(f"Pass requests:      {r['pass_requests_today']}")
+    print(f"Used categories:    {', '.join(r['used_categories']) if r['used_categories'] else '-'}")
+    print(f"Bonus today:        {r['bonus_minutes']} / {r['max_bonus_minutes']} min")
+    print()
+    print("Badges")
+    print("------")
+    for name, ok in r["badges"].items():
+        mark = "✓" if ok else "✗"
+        print(f"{mark} {name}")
+
+    return 0
+
+
+def json_status() -> int:
+    env = load_env(CONFIG_PATH)
+    state = read_state(env["STATE_DB"])
+    adlists = read_adlists(env["PIHOLE_GRAVITY"], adlist_ids(env))
+    now = now_ts()
+    policy = pass_policy(env, now)
+
+    pass_expires_at = int(state.get("pass_expires_at", "0") or "0")
+    cutoff = int(policy["cutoff_ts"])
+    effective_expires_at = min(pass_expires_at, cutoff) if pass_expires_at > 0 else 0
+
+    payload = {
+        "name": "FocusGate",
+        "weekly_schedule_supported": True,
+        "weekly_schedule": weekly_schedule_from_state(state),
+        "weekly_schedule_revision": int(state.get("weekly_schedule_revision", "0")),
+        "weekly_schedule_access": schedule_access_lease(weekly_schedule_from_state(state),
+            int(state.get("weekly_schedule_revision", "0")), now, state.get("mode", "unknown")),
+        "mode": state.get("mode", "unknown"),
+        "categories": [c for c in state.get("categories", "").split(",") if c],
+        "pass_started_at": int(state.get("pass_started_at", "0") or "0"),
+        "pass_opens_at": int(state.get("pass_opens_at", "0") or "0"),
+        "pass_expires_at": effective_expires_at,
+        "now": now,
+        "remaining_seconds": max(0, effective_expires_at - now),
+        "opens_in_seconds": max(0, int(state.get("pass_opens_at", "0") or "0") - now),
+        "pass_policy": policy,
+        "pass_budget": policy["budget"],
+        "current_pass": {
+            "started_at": int(state.get("pass_started_at", "0") or "0"),
+            "opens_at": int(state.get("pass_opens_at", "0") or "0"),
+            "expires_at": effective_expires_at,
+            "granted_minutes": max(
+                0,
+                int((effective_expires_at - int(state.get("pass_opens_at", "0") or "0") + 59) // 60),
+            ) if effective_expires_at > 0 else 0,
+        },
+        "weekend": policy["weekend"],
+        "lists": {
+            category: {
+                "id": item["id"],
+                "enabled": item["enabled"],
+                "status": "missing" if item["enabled"] is None else ("blocked" if item["enabled"] else "open"),
+                "comment": item["comment"],
+            }
+            for category, item in adlists.items()
+        },
+        "rewards": compute_rewards(env["STATE_DB"]),
+    }
+
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0
+
+
+
+
+def format_duration(seconds: int) -> str:
+    if seconds <= 0:
+        return "0m"
+    mins = seconds // 60
+    hours = mins // 60
+    rem = mins % 60
+    if hours and rem:
+        return f"{hours}h {rem}m"
+    if hours:
+        return f"{hours}h"
+    return f"{mins}m"
+
+
+def history(limit: int = 20) -> int:
+    env = load_env(CONFIG_PATH)
+    con = sqlite3.connect(env["STATE_DB"])
+    try:
+        rows = con.execute(
+            """
+            SELECT id, ts, event, mode, categories, duration_minutes, reason, details
+            FROM events
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+    finally:
+        con.close()
+
+    print("FocusGate History")
+    print("=================")
+
+    if not rows:
+        print("No events yet.")
+        return 0
+
+    for r in rows:
+        event_id, ts, event, mode, categories, duration, reason, details = r
+        when = fmt_ts(ts)
+        categories = categories or "-"
+        mode = mode or "-"
+        reason = reason or "-"
+        duration_txt = f"{duration}m" if duration else "-"
+
+        print(f"#{event_id:<3} {when}  {event:<15} mode={mode:<8} cats={categories}")
+        print(f"     duration={duration_txt:<6} reason={reason}")
+        if details:
+            print(f"     details={details}")
+
+    return 0
+
+
+def today() -> int:
+    env = load_env(CONFIG_PATH)
+    state = read_state(env["STATE_DB"])
+    rewards_data = compute_rewards(env["STATE_DB"])
+    events = today_events(env["STATE_DB"])
+
+    requested = [e for e in events if e["event"] == "pass_requested"]
+    opened = [e for e in events if e["event"] == "pass_opened"]
+    seals = [e for e in events if e["event"] == "seal"]
+
+    current_mode = state.get("mode", "unknown")
+    categories = state.get("categories", "")
+    expires_at = int(state.get("pass_expires_at", "0") or "0")
+    opens_at = int(state.get("pass_opens_at", "0") or "0")
+    now = now_ts()
+
+    print("FocusGate Today")
+    print("===============")
+    print(f"Date:              {today_str()}")
+    print(f"Mode:              {current_mode}")
+    print(f"Categories:        {categories or '-'}")
+
+    if current_mode == "pending" and opens_at > now:
+        print(f"Opens in:          {format_duration(opens_at - now)}")
+        print(f"Opens at:          {fmt_ts(opens_at)}")
+    elif current_mode == "open" and expires_at > now:
+        print(f"Remaining:         {format_duration(expires_at - now)}")
+        print(f"Expires at:        {fmt_ts(expires_at)}")
+    else:
+        print("Remaining:         -")
+
+    print()
+    print("Usage")
+    print("-----")
+    print(f"Pass requests:     {len(requested)}")
+    print(f"Pass opened:       {len(opened)}")
+    print(f"Seals:             {len(seals)}")
+    print(f"First pass:        {rewards_data['first_pass_time']}")
+    print(f"Used categories:   {', '.join(rewards_data['used_categories']) if rewards_data['used_categories'] else '-'}")
+
+    print()
+    print("Rewards")
+    print("-------")
+    print(f"Bonus:             {rewards_data['bonus_minutes']} / {rewards_data['max_bonus_minutes']} min")
+    for name, ok in rewards_data["badges"].items():
+        mark = "✓" if ok else "✗"
+        print(f"{mark} {name}")
+
+    print()
+    print("Recent events")
+    print("-------------")
+    for e in events[-8:]:
+        print(
+            f"{fmt_ts(e['ts'])}  {e['event']:<15} "
+            f"{e['categories'] or '-'}  {e['reason'] or ''}"
+        )
+
+    return 0
+
+
+def main() -> int:
+    if len(sys.argv) < 2:
+        print("Usage: friction status|seal|pass|cancel|expire|json|rewards|quests|quests-json|score|score-json|review|review-json|today|history")
+        return 2
+
+    cmd = sys.argv[1].lower()
+
+    if cmd in {"schedule-set", "schedule-bootstrap"}:
+        if len(sys.argv) != 3:
+            return pass_error("invalid_schedule", "Falta el horario JSON.")
+        return set_weekly_schedule(sys.argv[2], bootstrap=cmd == "schedule-bootstrap")
+    if cmd == "schedule-activate-once":
+        return activate_weekly_schedule_once()
+
+    if cmd == "status":
+        return status()
+
+    if cmd == "seal":
+        return seal()
+
+    if cmd == "pass":
+        if len(sys.argv) < 3:
+            print("Usage: friction pass total|social|nsfw|streaming|gaming|shopping|multi [--categories LIST] [--duration-minutes N] [--until-cutoff] [--request-id ID] [reason]")
+            return 2
+
+        kind = sys.argv[2].lower()
+        raw_categories = None
+        requested_minutes = None
+        until_cutoff = False
+        request_id = ""
+        reason_parts = []
+        index = 3
+        while index < len(sys.argv):
+            token = sys.argv[index]
+            if token == "--categories" and index + 1 < len(sys.argv):
+                raw_categories = [item for item in sys.argv[index + 1].split(",") if item]
+                index += 2
+                continue
+            if token == "--duration-minutes" and index + 1 < len(sys.argv):
+                try:
+                    requested_minutes = int(sys.argv[index + 1])
+                except ValueError:
+                    return pass_error("invalid_duration", "La duración debe ser un número entero de minutos.")
+                index += 2
+                continue
+            if token == "--until-cutoff":
+                until_cutoff = True
+                index += 1
+                continue
+            if token == "--request-id" and index + 1 < len(sys.argv):
+                request_id = sys.argv[index + 1].strip()
+                index += 2
+                continue
+            reason_parts.append(token)
+            index += 1
+
+        reason = " ".join(reason_parts).strip()
+
+        try:
+            requested_categories = pass_categories(kind, raw_categories)
+        except ValueError as error:
+            return pass_error("invalid_pass_categories", str(error))
+
+        if "shopping" in requested_categories and not reason:
+            print("Shopping pass requires a reason, ideally: item + budget.")
+            print('Example: friction pass shopping "comprar cable ethernet, presupuesto 500 MXN"')
+            return 2
+
+        return request_pass(
+            kind,
+            reason,
+            requested_minutes=requested_minutes,
+            until_cutoff=until_cutoff,
+            request_id=request_id,
+            selected_categories=raw_categories,
+        )
+
+    if cmd == "cancel":
+        return cancel_pending()
+
+    if cmd == "expire":
+        return expire()
+
+    if cmd == "open-at":
+        if len(sys.argv) != 3:
+            print("Usage: friction open-at EPOCH")
+            return 2
+        try:
+            opens_at = int(sys.argv[2])
+        except ValueError:
+            print("Usage: friction open-at EPOCH")
+            return 2
+        return open_at(opens_at)
+
+    if cmd == "json":
+        return json_status()
+
+    if cmd == "rewards":
+        return rewards()
+
+    if cmd == "quests":
+        return quests()
+
+    if cmd == "quests-json":
+        return quests_json()
+
+    if cmd == "score":
+        return score()
+
+    if cmd == "score-json":
+        return score_json()
+
+    if cmd == "review":
+        if len(sys.argv) < 3:
+            print("Usage: friction review yes|mixed|auto [note]")
+            return 2
+        outcome = sys.argv[2]
+        note = " ".join(sys.argv[3:]).strip()
+        return review_pass(outcome, note)
+
+    if cmd == "review-json":
+        return review_json()
+
+    if cmd == "history":
+        limit = 20
+        if len(sys.argv) >= 3:
+            try:
+                limit = int(sys.argv[2])
+            except ValueError:
+                print("Usage: friction history [limit]")
+                return 2
+        return history(limit)
+
+    if cmd == "today":
+        return today()
+
+    print(f"Unknown command: {cmd}")
+    print("Usage: friction status|seal|pass|cancel|expire|json|rewards|quests|quests-json|score|score-json|review|review-json|today|history")
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

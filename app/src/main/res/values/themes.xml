@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.FocusGate" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowActionBar">false</item>
+    </style>
+
+    <style name="Theme.FocusGate.Splash" parent="Theme.SplashScreen">
+        <item name="windowSplashScreenBackground">@color/focusgate_splash_bg</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/ic_focusgate_splash</item>
+        <item name="windowSplashScreenIconBackgroundColor">@color/focusgate_splash_icon_bg</item>
+        <item name="postSplashScreenTheme">@style/Theme.FocusGate</item>
+    </style>
+
+    <style name="Theme.FocusGate.Login" parent="@style/Theme.FocusGate">
+        <item name="windowActionBar">false</item>
+        <item name="windowNoTitle">true</item>
+        <item name="android:windowActionBar">false</item>
+        <item name="android:windowNoTitle">true</item>
+    </style>
+
+</resources>

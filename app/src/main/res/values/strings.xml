@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">FocusGate</string>
+    <string name="device_admin_description">Administración local de FocusGate para proteger la app frente a Forzar detención y desinstalación. No solicita borrar datos, bloquear la pantalla ni cambiar contraseñas.</string>
+    <string name="accessibility_description">FocusGate observa qué app está en primer plano para aplicar tus reglas. Sólo inspecciona texto dentro de Ajustes e instaladores cuando intentan detener, desactivar o desinstalar FocusGate; no registra contenido, contraseñas ni texto de aplicaciones financieras.</string>
+</resources>

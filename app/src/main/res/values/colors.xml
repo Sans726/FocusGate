@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="focusgate_splash_bg">#080E14</color>
+    <color name="focusgate_splash_icon_bg">#111827</color>
+    <color name="focusgate_splash_accent">#88C0D0</color>
+</resources>

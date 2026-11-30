@@ -1,0 +1,63 @@
+# Android Studio
+.idea/
+*.iml
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Toolchain local autocontenido
+.toolchains/
+
+# Gradle y Kotlin
+.gradle/
+.kotlin/
+build/
+**/build/
+
+# Configuración local y credenciales
+local.properties
+secrets.properties
+.secrets/
+.secrets
+.secrets/
+*.jks
+*.keystore
+
+# Artefactos compilados
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+
+# Backups históricos
+checkpoints/
+*.bak
+*.bak-*
+*.backup
+*.orig
+
+# Informes generados
+reports/
+theme-audit/
+
+# Logs y archivos temporales
+*.log
+*~
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# Academic edition: generated or private backend state
+__pycache__/
+*.pyc
+*.env
+.env
+backend/data/
+backend/backups/
+backend/web/uploads/
+*.sqlite
+*.sqlite3
+*.db
+artifacts/
