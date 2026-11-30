@@ -73,6 +73,11 @@ El pipeline conserva las tareas de calidad del flujo anterior y añade revisión
 de publicación, Python explícito, permisos de lectura y reportes de CI.
 No compila una distribución firmada ni despliega el backend.
 
+En la primera ejecución remota, `setup-android@v3` intentó instalar su paquete
+predeterminado obsoleto `tools`. El workflow solicita ahora sólo `platform-tools`
+en esa acción y conserva la instalación explícita de Android 35 y Build Tools
+35.0.0. Las comprobaciones del proyecto se mantienen completas.
+
 El 30 de noviembre de 2026 se publicó la edición preparada en
 [Sans726/FocusGate](https://github.com/Sans726/FocusGate) como repositorio privado,
 con descripción y topics académicos. El commit inicial `c2c25c0` se conserva.
